@@ -18,6 +18,9 @@ from typing import Any
 import numpy as np
 
 
+_PROTO_LEN_RE = re.compile(r"\b(?:TLSv1\.3|TLSv1\.2|SSL|TLS|TCP)\s+(\d+)\b")
+
+
 @dataclass(frozen=True)
 class HandshakeTraceRecord:
     """Extracted timing record for one real TLS 1.3 or SSHv2 handshake."""
@@ -42,6 +45,7 @@ def parse_ssh_tshark_output(tshark_stdout: str) -> list[HandshakeTraceRecord]:
     retrans = 0
     in_session = False
     seen_new_keys = False
+    seen_banner = False
     encrypted_server_pkts = 0
 
     for raw in tshark_stdout.splitlines():
@@ -62,9 +66,11 @@ def parse_ssh_tshark_output(tshark_stdout: str) -> list[HandshakeTraceRecord]:
         if "[SYN]" in line and "[SYN, ACK]" not in line:
             loop_count += 1
             rtt_start = ts
+            start_time = ts
             retrans = 0
             in_session = True
             seen_new_keys = False
+            seen_banner = False
             encrypted_server_pkts = 0
             continue
         if "[SYN, ACK]" in line:
@@ -73,8 +79,10 @@ def parse_ssh_tshark_output(tshark_stdout: str) -> list[HandshakeTraceRecord]:
         if "[RST, ACK]" in line and in_session:
             in_session = False
             continue
-        if "Client: Protocol" in line and in_session:
-            start_time = ts
+        if "Protocol (" in line and in_session:
+            if not seen_banner:
+                start_time = ts
+                seen_banner = True
             continue
         if "New Keys" in line and in_session:
             seen_new_keys = True
@@ -119,7 +127,10 @@ def parse_tls_tshark_output(tshark_stdout: str) -> list[HandshakeTraceRecord]:
             continue
         try:
             ts = float(tokens[1])
-            pkt_len = float(tokens[5]) if tokens[5].isdigit() else float(tokens[6])
+            m = _PROTO_LEN_RE.search(line)
+            pkt_len = float(m.group(1)) if m else (
+                float(tokens[5]) if tokens[5].isdigit() else float(tokens[6])
+            )
         except (ValueError, IndexError):
             continue
 
@@ -137,18 +148,25 @@ def parse_tls_tshark_output(tshark_stdout: str) -> list[HandshakeTraceRecord]:
         if "Client Hello" in line:
             loop_count += 1
             start_time = ts
+            cert_flag = False
+            end_flag = False
             continue
-        if "Server Hello" in line:
+
+        # TLS 1.3 records may be coalesced in one segment
+        # (e.g. "Server Hello, Change Cipher Spec, Application Data").
+        has_sh = "Server Hello" in line
+        has_ccs = "Change Cipher Spec" in line
+        has_app = "Application Data" in line
+
+        if has_sh:
             cert_bytes = pkt_len
             cert_flag = True
-            continue
-        if "Change Cipher Spec" in line:
+        elif has_app and cert_flag:
+            cert_bytes += pkt_len
+        if has_ccs:
             cert_flag = False
             end_flag = True
-            continue
-        if "Application Data" in line:
-            if cert_flag:
-                cert_bytes += pkt_len
+        if has_app and not has_sh:
             if end_flag and loop_count > 0:
                 records.append(
                     HandshakeTraceRecord(
